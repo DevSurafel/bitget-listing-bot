@@ -19,7 +19,7 @@ type HmacSha256 = Hmac<Sha256>;
 const API_KEY: &str = "***REMOVED***";
 const SECRET_KEY: &str = "***REMOVED***";
 const PASSPHRASE: &str = "***REMOVED***";
-const TARGET_TOKEN: &str = "ZOOSUSDT";
+const TARGET_TOKEN: &str = "ZOOUSDT";
 const COIN_AMOUNT: &str = "10000"; // Adjust based on balance
 
 // Endpoint constants
