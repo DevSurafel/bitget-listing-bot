@@ -13,9 +13,7 @@ use once_cell::sync::Lazy;
 type HmacSha256 = Hmac<Sha256>;
 
 // API Credentials
-const API_KEY: &str = "***REMOVED***";
 const SECRET_KEY: &str = "***REMOVED***";
-const PASSPHRASE: &str = "***REMOVED***";
 const TARGET_TOKEN: &str = "ZOOUSDT";
 const COIN_AMOUNT: &str = "10000"; // Adjust based on balance
 
