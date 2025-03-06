@@ -17,7 +17,7 @@ const API_KEY: &str = "***REMOVED***";
 const SECRET_KEY: &str = "***REMOVED***";
 const PASSPHRASE: &str = "***REMOVED***";
 const TARGET_TOKEN: &str = "BGBUSDT";
-const COIN_AMOUNT: &str = "0.1333"; // Adjust based on balance
+const COIN_AMOUNT: &str = "0.34591"; // Adjust based on balance
 const WS_URL: &str = "wss://ws.bitget.com/spot/v1/stream";
 
 // Pre-compute formatted symbol
