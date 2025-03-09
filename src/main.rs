@@ -18,7 +18,7 @@ type HmacSha256 = Hmac<Sha256>;
 const API_KEY: &str = "***REMOVED***";
 const SECRET_KEY: &str = "***REMOVED***";
 const PASSPHRASE: &str = "***REMOVED***";
-const TARGET_TOKEN: &str = "BGBTUSDT";
+const TARGET_TOKEN: &str = "BGBUSDT";
 const COIN_AMOUNT: &str = "0.2562"; // Adjust based on balance
 
 // Endpoint constants
