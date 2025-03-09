@@ -19,7 +19,7 @@ const API_KEY: &str = "***REMOVED***";
 const SECRET_KEY: &str = "***REMOVED***";
 const PASSPHRASE: &str = "***REMOVED***";
 const TARGET_TOKEN: &str = "BGBUSDT";
-const COIN_AMOUNT: &str = "0.2570";
+const COIN_AMOUNT: &str = "0.256";
 
 // Endpoint constants
 const API_BASE_URL: &str = "https://api.bitget.com";
