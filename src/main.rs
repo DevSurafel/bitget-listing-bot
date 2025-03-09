@@ -18,8 +18,8 @@ type HmacSha256 = Hmac<Sha256>;
 const API_KEY: &str = "***REMOVED***";
 const SECRET_KEY: &str = "***REMOVED***";
 const PASSPHRASE: &str = "***REMOVED***";
-const TARGET_TOKEN: &str = "BGBUSDT";
-const COIN_AMOUNT: &str = "0.2570"; // Adjust based on balance
+const TARGET_TOKEN: &str = "PAWSUSDT";
+const COIN_AMOUNT: &str = "1015000"; // Adjust based on balance
 
 // Endpoint constants
 const API_BASE_URL: &str = "https://api.bitget.com";
