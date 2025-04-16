@@ -19,7 +19,7 @@ const API_KEY: &str = "***REMOVED***";
 const SECRET_KEY: &str = "***REMOVED***";
 const PASSPHRASE: &str = "***REMOVED***";
 const TARGET_TOKEN: &str = "PAWSUSDT";
-const COIN_AMOUNT: &str = "984000"; // Adjust based on balance
+const COIN_AMOUNT: &str = "1020200"; // Adjust based on balance
 
 // Endpoint constants
 const API_BASE_URL: &str = "https://api.bitget.com";
