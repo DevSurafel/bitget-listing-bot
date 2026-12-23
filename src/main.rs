@@ -1,506 +1,392 @@
-use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
-use futures_util::{StreamExt, SinkExt};
+use futures_util::{SinkExt, StreamExt};
+use hft_bot::{
+    available_balance, is_success_code, market_sell_body, redact, sign_request, symbol_is_online,
+    ws_ticker_update_for, Config,
+};
 use reqwest::{Client, ClientBuilder};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
-use base64::{engine::general_purpose, Engine};
-use serde_json::{json, Value};
+use serde_json::Value;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH, Instant};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{mpsc, Mutex};
 use tokio::time::{sleep, Duration};
-use once_cell::sync::Lazy;
-use std::env;
+use tokio_tungstenite::{connect_async, tungstenite::protocol::Message};
 
-type HmacSha256 = Hmac<Sha256>;
-
-// API Credentials - Loaded from environment variables
-static API_KEY: Lazy<String> = Lazy::new(|| {
-    env::var("BITGET_API_KEY").expect("BITGET_API_KEY must be set in .env file")
-});
-static SECRET_KEY: Lazy<String> = Lazy::new(|| {
-    env::var("BITGET_SECRET_KEY").expect("BITGET_SECRET_KEY must be set in .env file")
-});
-static PASSPHRASE: Lazy<String> = Lazy::new(|| {
-    env::var("BITGET_PASSPHRASE").expect("BITGET_PASSPHRASE must be set in .env file")
-});
-static TARGET_TOKEN: Lazy<String> = Lazy::new(|| {
-    env::var("TARGET_TOKEN").expect("TARGET_TOKEN must be set in .env file")
-});
-static COIN_AMOUNT: Lazy<String> = Lazy::new(|| {
-    env::var("COIN_AMOUNT").expect("COIN_AMOUNT must be set in .env file")
-});
-
-// Endpoint constants
+// Endpoint constants (Bitget spot v2; the v1 API has been decommissioned)
 const API_BASE_URL: &str = "https://api.bitget.com";
-const WS_URL: &str = "wss://ws.bitget.com/spot/v1/stream";
+const WS_URL: &str = "wss://ws.bitget.com/v2/ws/public";
+const BALANCE_PATH: &str = "/api/v2/spot/account/assets";
+const ORDER_PATH: &str = "/api/v2/spot/trade/place-order";
+const SYMBOLS_PATH: &str = "/api/v2/spot/public/symbols";
+const TIME_PATH: &str = "/api/v2/public/time";
 
-// Pre-compute formatted symbol
-static FORMATTED_SYMBOL: Lazy<String> = Lazy::new(|| format!("{}_SPBL", *TARGET_TOKEN));
+/// Stop retrying after this many failed live order attempts.
+const MAX_ORDER_ATTEMPTS: u32 = 5;
 
-// Improved atomic flags for better state management
 static ORDER_EXECUTED: AtomicBool = AtomicBool::new(false);
 static ORDER_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+static ORDER_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
 
-// Pre-computed API paths
-const BALANCE_PATH: &str = "/api/spot/v1/account/assets";
-const ORDER_PATH: &str = "/api/spot/v1/trade/orders";
-
-// Cache the balance check to avoid redundant API calls
 struct BalanceCache {
     timestamp: Instant,
     balance: f64,
 }
 
-static BALANCE_CACHE: Lazy<Mutex<Option<BalanceCache>>> = Lazy::new(|| Mutex::new(None));
-
-// Precompute the order request body and signature
-static ORDER_BODY: Lazy<String> = Lazy::new(|| {
-    json!({
-        "symbol": *FORMATTED_SYMBOL,
-        "side": "sell",
-        "orderType": "market",
-        "quantity": *COIN_AMOUNT,
-        "force": "gtc"
-    }).to_string()
-});
-
-static ORDER_SIGNATURE: Lazy<String> = Lazy::new(|| {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
-        .to_string();
-    sign_request(&timestamp, "POST", ORDER_PATH, &ORDER_BODY)
-});
-
-/// Generates an HMAC-SHA256 signature
-#[inline]
-fn sign_request(timestamp: &str, method: &str, path: &str, body: &str) -> String {
-    let message = format!("{}{}{}{}", timestamp, method, path, body);
-    let mut mac = HmacSha256::new_from_slice(SECRET_KEY.as_bytes()).expect("HMAC initialization failed");
-    mac.update(message.as_bytes());
-    general_purpose::STANDARD.encode(mac.finalize().into_bytes())
+struct Bot {
+    cfg: Config,
+    client: Client,
+    symbol: String,
+    order_body: String,
+    balance_path: String,
+    balance_cache: Mutex<Option<BalanceCache>>,
 }
 
-/// Checks account balance for the token with caching
-async fn check_balance(client: &Arc<Client>, coin_symbol: &str) -> Option<f64> {
-    // Check cache first to avoid redundant API calls
-    {
-        let cache = BALANCE_CACHE.lock().await;
-        if let Some(cached) = &*cache {
-            // Use cached balance if less than 5 seconds old
+fn now_millis() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before 1970")
+        .as_millis()
+        .to_string()
+}
+
+impl Bot {
+    fn signed(&self, req: reqwest::RequestBuilder, method: &str, path: &str, body: &str) -> reqwest::RequestBuilder {
+        // Sign with the same timestamp that is sent. Bitget rejects stale or
+        // mismatched timestamps, so the signature must be computed per request.
+        let ts = now_millis();
+        let sig = sign_request(&self.cfg.secret_key, &ts, method, path, body);
+        req.header("Content-Type", "application/json")
+            .header("ACCESS-KEY", &self.cfg.api_key)
+            .header("ACCESS-SIGN", sig)
+            .header("ACCESS-TIMESTAMP", ts)
+            .header("ACCESS-PASSPHRASE", &self.cfg.passphrase)
+    }
+
+    /// Available balance of the base coin, cached for 5 seconds.
+    async fn check_balance(&self) -> Option<f64> {
+        if let Some(cached) = &*self.balance_cache.lock().await {
             if cached.timestamp.elapsed() < Duration::from_secs(5) {
                 return Some(cached.balance);
             }
         }
-    }
 
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
-        .to_string();
+        // The query string is part of the signed request path.
+        let req = self.client.get(format!("{}{}", API_BASE_URL, self.balance_path));
+        let resp = self
+            .signed(req, "GET", &self.balance_path, "")
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await;
 
-    let signature = sign_request(&timestamp, "GET", BALANCE_PATH, "");
-
-    let response = client
-        .get(format!("{}{}", API_BASE_URL, BALANCE_PATH))
-        .header("Content-Type", "application/json")
-        .header("ACCESS-KEY", API_KEY.as_str())
-        .header("ACCESS-SIGN", &signature)
-        .header("ACCESS-TIMESTAMP", &timestamp)
-        .header("ACCESS-PASSPHRASE", PASSPHRASE.as_str())
-        .timeout(Duration::from_secs(3))
-        .send()
-        .await;
-
-    match response {
-        Ok(resp) if resp.status().is_success() => {
-            let json: Value = match resp.json().await {
-                Ok(j) => j,
-                Err(_) => return None,
-            };
-
-            let coin_prefix = coin_symbol.split('_').next().unwrap_or(coin_symbol);
-
-            if let Some(assets) = json["data"].as_array() {
-                for asset in assets {
-                    if asset["coin"].as_str() == Some(coin_prefix) {
-                        if let Some(avail_str) = asset["available"].as_str() {
-                            if let Ok(balance) = avail_str.parse::<f64>() {
-                                // Update cache
-                                let mut cache = BALANCE_CACHE.lock().await;
-                                *cache = Some(BalanceCache {
-                                    timestamp: Instant::now(),
-                                    balance,
-                                });
-                                return Some(balance);
-                            }
-                        }
-                    }
+        match resp {
+            Ok(r) if r.status().is_success() => {
+                let json: Value = r.json().await.ok()?;
+                if !is_success_code(&json) {
+                    eprintln!("❌ Balance request rejected: {}", json["msg"]);
+                    return None;
                 }
+                let balance = available_balance(&json, &self.cfg.base_coin)?;
+                *self.balance_cache.lock().await = Some(BalanceCache {
+                    timestamp: Instant::now(),
+                    balance,
+                });
+                Some(balance)
             }
-            None
+            Ok(r) => {
+                eprintln!("❌ Failed to fetch balance: HTTP {}", r.status());
+                None
+            }
+            Err(e) => {
+                eprintln!("❌ Failed to fetch balance: {}", e);
+                None
+            }
         }
-        _ => {
-            eprintln!("❌ Failed to fetch balance");
-            None
+    }
+
+    /// Places (or, in dry-run mode, simulates) the market sell order.
+    async fn execute_sell_order(&self, detected: &str) -> bool {
+        if ORDER_EXECUTED.load(Ordering::SeqCst) {
+            return true;
         }
-    }
-}
-
-/// Prepares and executes a sell order with minimal latency
-async fn execute_sell_order(client: &Arc<Client>, coin_symbol: &str) -> bool {
-    // Prevent concurrent order execution attempts
-    if ORDER_EXECUTED.load(Ordering::SeqCst) {
-        println!("⚠️ Order already executed, skipping duplicate.");
-        return true;
-    }
-
-    if ORDER_IN_PROGRESS
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        println!("⚠️ Order execution already in progress, skipping duplicate attempt.");
-        return false;
-    }
-
-    // Attempt to get cached balance or fetch if needed
-    let start_time = Instant::now();
-    let balance = check_balance(client, coin_symbol).await;
-    let amount: f64 = COIN_AMOUNT.parse().unwrap_or(0.0);
-
-    if let Some(avail) = balance {
-        if avail < amount {
-            println!(
-                "⚠️ Insufficient balance: {} available, {} requested",
-                avail, amount
-            );
-            ORDER_IN_PROGRESS.store(false, Ordering::SeqCst);
+        if ORDER_IN_PROGRESS
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
             return false;
         }
-    }
 
-    // Prepare order request - precompute as much as possible
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_millis()
-        .to_string();
+        if self.cfg.dry_run {
+            println!("🧪 DRY RUN: {} detected, would POST {}{}", detected, API_BASE_URL, ORDER_PATH);
+            println!("🧪 DRY RUN: order body {}", self.order_body);
+            println!("🧪 DRY RUN: no order was sent. Set DRY_RUN=false to trade for real.");
+            ORDER_EXECUTED.store(true, Ordering::SeqCst);
+            ORDER_IN_PROGRESS.store(false, Ordering::SeqCst);
+            return true;
+        }
 
-    println!("⏱ Preparation time: {:?}", start_time.elapsed());
-    let request_start = Instant::now();
+        let attempt = ORDER_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
+        let start_time = Instant::now();
+        let amount: f64 = self.cfg.coin_amount.parse().unwrap_or(0.0);
 
-    // Execute with minimal timeout for urgency
-    let response = client
-        .post(format!("{}{}", API_BASE_URL, ORDER_PATH))
-        .header("Content-Type", "application/json")
-        .header("ACCESS-KEY", API_KEY.as_str())
-        .header("ACCESS-SIGN", &*ORDER_SIGNATURE) // Dereference Lazy<String> to get &str
-        .header("ACCESS-TIMESTAMP", &timestamp)
-        .header("ACCESS-PASSPHRASE", PASSPHRASE.as_str())
-        .body(ORDER_BODY.clone())
-        .timeout(Duration::from_millis(800))
-        .send()
-        .await;
-
-    let elapsed = request_start.elapsed();
-    println!("⏱ Sell order request latency: {:?}", elapsed);
-
-    match response {
-        Ok(resp) => {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_else(|_| "Unknown error".to_string());
-            println!("📊 Response Status: {} | {}", status, text);
-
-            if status.is_success() {
-                ORDER_EXECUTED.store(true, Ordering::SeqCst);
+        if let Some(avail) = self.check_balance().await {
+            if avail < amount {
+                println!("⚠️ Insufficient balance: {} available, {} requested", avail, amount);
                 ORDER_IN_PROGRESS.store(false, Ordering::SeqCst);
-                println!(
-                    "✅ SELL ORDER PLACED FOR {} at {:?}",
-                    *FORMATTED_SYMBOL,
-                    SystemTime::now()
-                );
-                return true;
-            } else {
-                ORDER_IN_PROGRESS.store(false, Ordering::SeqCst);
-                println!("❌ API ERROR: {}", text);
                 return false;
             }
         }
-        Err(e) => {
-            ORDER_IN_PROGRESS.store(false, Ordering::SeqCst);
-            println!("❌ REQUEST FAILED: {}", e);
-            return false;
-        }
+
+        println!("⏱ Preparation time: {:?} (attempt {}/{})", start_time.elapsed(), attempt, MAX_ORDER_ATTEMPTS);
+        let request_start = Instant::now();
+
+        let req = self.client.post(format!("{}{}", API_BASE_URL, ORDER_PATH));
+        let response = self
+            .signed(req, "POST", ORDER_PATH, &self.order_body)
+            .body(self.order_body.clone())
+            .timeout(Duration::from_millis(800))
+            .send()
+            .await;
+
+        println!("⏱ Sell order request latency: {:?}", request_start.elapsed());
+
+        let ok = match response {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_else(|_| "Unknown error".to_string());
+                println!("📊 Response Status: {} | {}", status, text);
+                // Bitget can answer HTTP 200 with a non-zero business code.
+                let code_ok = serde_json::from_str::<Value>(&text)
+                    .map(|v| is_success_code(&v))
+                    .unwrap_or(false);
+                if status.is_success() && code_ok {
+                    ORDER_EXECUTED.store(true, Ordering::SeqCst);
+                    println!("✅ SELL ORDER PLACED FOR {}", self.symbol);
+                    true
+                } else {
+                    println!("❌ API ERROR: {}", text);
+                    false
+                }
+            }
+            Err(e) => {
+                println!("❌ REQUEST FAILED: {}", e);
+                false
+            }
+        };
+        ORDER_IN_PROGRESS.store(false, Ordering::SeqCst);
+        ok
     }
 }
 
-/// Polling function optimized for lower CPU usage but still fast response
-async fn poll_token_status(client: Arc<Client>, tx: mpsc::Sender<String>) {
-    let endpoint = format!("{}/api/spot/v1/public/products", API_BASE_URL);
-    let mut backoff = 50; // Start with 50ms polling interval
+/// HTTP polling fallback on the public symbol-info endpoint.
+async fn poll_token_status(bot: Arc<Bot>, tx: mpsc::Sender<String>) {
+    let endpoint = format!("{}{}?symbol={}", API_BASE_URL, SYMBOLS_PATH, bot.cfg.target_token);
+    let base = bot.cfg.poll_interval_ms;
+    let mut backoff = base;
 
-    loop {
-        if ORDER_EXECUTED.load(Ordering::SeqCst) {
-            println!("✅ Polling stopped: Order executed successfully.");
-            return;
-        }
-
-        match client
-            .get(&endpoint)
-            .timeout(Duration::from_millis(800))
-            .send()
-            .await
-        {
+    while !ORDER_EXECUTED.load(Ordering::SeqCst) {
+        match bot.client.get(&endpoint).timeout(Duration::from_millis(800)).send().await {
             Ok(resp) => {
                 if let Ok(json_resp) = resp.json::<Value>().await {
-                    // Reset backoff on successful response
-                    backoff = 50;
-
-                    if json_resp["data"]
-                        .as_array()
-                        .unwrap_or(&vec![])
-                        .iter()
-                        .any(|item| item["symbolName"] == *TARGET_TOKEN && item["status"] == "online")
-                    {
-                        println!("🚨 Token {} detected via polling!", *TARGET_TOKEN);
-                        let _ = tx.try_send(TARGET_TOKEN.to_string());
+                    backoff = base;
+                    if symbol_is_online(&json_resp, &bot.cfg.target_token) {
+                        println!("🚨 Token {} detected via polling!", bot.cfg.target_token);
+                        let _ = tx.try_send(bot.cfg.target_token.clone());
                     }
                 }
             }
             Err(e) => {
                 println!("Polling error: {}. Retrying with backoff...", e);
-                // Increase backoff on error, cap at 500ms
-                backoff = (backoff * 2).min(500);
+                backoff = (backoff * 2).min(base.max(500));
             }
         }
-
         sleep(Duration::from_millis(backoff)).await;
     }
 }
 
-/// Optimized WebSocket listener
-async fn listen_websocket(tx: mpsc::Sender<String>) {
+/// WebSocket ticker listener with auto-reconnect.
+async fn listen_websocket(token: String, tx: mpsc::Sender<String>) {
     println!("🔗 Connecting to WebSocket: {}", WS_URL);
+    let subscribe_msg = serde_json::json!({
+        "op": "subscribe",
+        "args": [{ "instType": "SPOT", "channel": "ticker", "instId": token }]
+    })
+    .to_string();
 
-    loop {
-        if ORDER_EXECUTED.load(Ordering::SeqCst) {
-            println!("✅ WebSocket stopped: Order executed successfully.");
-            return;
-        }
-
-        match connect_async(WS_URL).await {
-            Ok((ws_stream, _)) => {
-                println!("✅ WebSocket connected!");
-                let (mut write, read) = ws_stream.split(); // Removed `mut` from `read`
-
-                // Ping message to keep connection alive
-                let ping_msg = json!({"op": "ping"});
-
-                // Subscribe message
-                let subscribe_msg = json!({
-                    "op": "subscribe",
-                    "args": [{
-                        "instType": "sp",
-                        "channel": "ticker",
-                        "instId": *TARGET_TOKEN
-                    }]
-                });
-
-                // Send subscribe message
-                if let Err(e) = write.send(Message::Text(subscribe_msg.to_string())).await {
-                    println!("❌ Failed to subscribe: {}. Reconnecting...", e);
-                    sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-
-                // Start ping task
-                let write_clone = write.reunite(read).unwrap();
-
-                let (mut ws_write, mut ws_read) = write_clone.split(); // Added `mut` to `ws_read`
-
-                // Spawn a ping task to keep connection alive
-                let ping_task = tokio::spawn(async move {
-                    loop {
-                        if ORDER_EXECUTED.load(Ordering::SeqCst) {
-                            return;
-                        }
-
-                        if let Err(e) = ws_write.send(Message::Text(ping_msg.to_string())).await {
-                            println!("❌ Failed to send ping: {}", e);
-                            return;
-                        }
-
-                        sleep(Duration::from_secs(15)).await;
-                    }
-                });
-
-                // Process incoming messages
-                while let Some(message) = ws_read.next().await {
-                    if ORDER_EXECUTED.load(Ordering::SeqCst) {
-                        ping_task.abort();
-                        println!("✅ WebSocket stopped: Order executed successfully.");
-                        return;
-                    }
-
-                    match message {
-                        Ok(msg) => {
-                            if let Ok(json_msg) = serde_json::from_str::<Value>(&msg.to_string()) {
-                                if json_msg.get("action").and_then(Value::as_str) == Some("update") {
-                                    if let Some(inst_id) = json_msg
-                                        .get("arg")
-                                        .and_then(|a| a.get("instId"))
-                                        .and_then(Value::as_str)
-                                    {
-                                        if inst_id == *TARGET_TOKEN {
-                                            println!(
-                                                "🚨 TARGET TOKEN DETECTED via WebSocket: {}",
-                                                inst_id
-                                            );
-                                            // Use try_send to avoid blocking
-                                            let _ = tx.try_send(inst_id.to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            println!("WebSocket error: {}. Reconnecting...", e);
-                            ping_task.abort();
-                            break;
-                        }
-                    }
-                }
-            }
+    while !ORDER_EXECUTED.load(Ordering::SeqCst) {
+        let (ws_stream, _) = match connect_async(WS_URL).await {
+            Ok(s) => s,
             Err(e) => {
                 println!("❌ WebSocket connection failed: {}. Retrying in 1s...", e);
                 sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+        };
+        println!("✅ WebSocket connected!");
+        let (mut ws_write, mut ws_read) = ws_stream.split();
+
+        if let Err(e) = ws_write.send(Message::Text(subscribe_msg.clone())).await {
+            println!("❌ Failed to subscribe: {}. Reconnecting...", e);
+            sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+
+        // Bitget expects the plain string "ping" at least every 30 seconds.
+        let ping_task = tokio::spawn(async move {
+            while !ORDER_EXECUTED.load(Ordering::SeqCst) {
+                if let Err(e) = ws_write.send(Message::Text("ping".into())).await {
+                    println!("❌ Failed to send ping: {}", e);
+                    return;
+                }
+                sleep(Duration::from_secs(15)).await;
+            }
+        });
+
+        while let Some(message) = ws_read.next().await {
+            if ORDER_EXECUTED.load(Ordering::SeqCst) {
+                break;
+            }
+            match message {
+                Ok(Message::Text(text)) => {
+                    if let Some(inst_id) = ws_ticker_update_for(&text, &token) {
+                        println!("🚨 TARGET TOKEN DETECTED via WebSocket: {}", inst_id);
+                        let _ = tx.try_send(inst_id);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    println!("WebSocket error: {}. Reconnecting...", e);
+                    break;
+                }
             }
         }
+        ping_task.abort();
     }
 }
 
-/// Warm up connection and DNS cache
-async fn warm_up_connections(client: &Arc<Client>) {
+/// Opens pooled connections to the API host so the first order skips TLS setup.
+async fn warm_up_connections(client: &Client) {
     println!("🔥 Warming up connections and DNS cache...");
-
-    // Prefetch DNS and establish connection pool
-    let endpoints = [
-        format!("{}/api/spot/v1/public/time", API_BASE_URL),
-        format!("{}{}", API_BASE_URL, BALANCE_PATH),
-        format!("{}{}", API_BASE_URL, ORDER_PATH),
-    ];
-
-    let mut handles = Vec::new();
-
-    for endpoint in endpoints {
-        let client_clone = client.clone();
-        let handle = tokio::spawn(async move {
-            let _ = client_clone.get(&endpoint).send().await;
-        });
-        handles.push(handle);
-    }
-
-    // Wait for all warmup requests to complete
-    for handle in handles {
-        let _ = handle.await;
-    }
-
+    let _ = client
+        .get(format!("{}{}", API_BASE_URL, TIME_PATH))
+        .send()
+        .await;
     println!("✅ Connection warmup complete");
 }
 
-/// Pre-calculate signature for faster order execution
-async fn prepare_signature_cache(client: &Arc<Client>) {
-    println!("🔐 Checking authentication and pre-warming API connections...");
-
-    // Check balance to ensure credentials are valid and warm up connections
-    if let Some(balance) = check_balance(client, &TARGET_TOKEN).await {
-        println!("✅ Authentication successful. Available balance: {}", balance);
-
-        // Pre-populate the balance cache
-        let mut cache = BALANCE_CACHE.lock().await;
-        *cache = Some(BalanceCache {
-            timestamp: Instant::now(),
-            balance,
-        });
-    } else {
-        println!("⚠️ Could not validate authentication. Please check your API credentials.");
-    }
+fn print_help() {
+    println!(
+        "hft-bot: Bitget new-listing sell bot\n\n\
+         USAGE: hft-bot [--check-config] [--help]\n\n\
+         Configuration comes from environment variables or a .env file (see .env.example).\n\
+         DRY_RUN defaults to true: nothing is sent to the exchange until you set DRY_RUN=false.\n\n\
+         --check-config   validate configuration, print a redacted summary and exit\n\
+         --help           show this message"
+    );
 }
 
-/// Main async function
 #[tokio::main]
 async fn main() {
-    // Load environment variables from .env file
-    dotenv::dotenv().ok();
-    
-    println!("🚀 Starting Bitget HFT Bot at {:?}", SystemTime::now());
-    println!("🎯 Targeting token: {}", *TARGET_TOKEN);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
+    }
+    if let Some(bad) = args.iter().find(|a| *a != "--check-config") {
+        eprintln!("Unknown argument: {}\n", bad);
+        print_help();
+        std::process::exit(2);
+    }
 
-    // Create optimized HTTP client with connection pooling and DNS caching
-    let client = Arc::new(
-        ClientBuilder::new()
-            .tcp_keepalive(Some(Duration::from_secs(60)))
-            .timeout(Duration::from_secs(10))
-            .pool_max_idle_per_host(10)
-            .build()
-            .expect("Failed to build HTTP client"),
-    );
+    dotenvy::dotenv().ok();
 
-    // Warm up connections before starting
-    warm_up_connections(&client).await;
-
-    // Pre-authenticate and validate credentials
-    prepare_signature_cache(&client).await;
-
-    // Channel for communicating token detection with sufficient buffer
-    let (tx, mut rx) = mpsc::channel::<String>(32);
-
-    // High priority channel for websocket detections
-    let (priority_tx, mut priority_rx) = mpsc::channel::<String>(8);
-
-    // Spawn WebSocket listener
-    let ws_tx = priority_tx.clone();
-    tokio::spawn(async move {
-        listen_websocket(ws_tx).await;
-    });
-
-    // Spawn polling fallback
-    let client_poll = client.clone();
-    let poll_tx = tx.clone();
-    tokio::spawn(async move {
-        poll_token_status(client_poll, poll_tx).await;
-    });
-
-    // Spawn priority order processor
-    let priority_client = client.clone();
-    tokio::spawn(async move {
-        while let Some(coin_symbol) = priority_rx.recv().await {
-            if execute_sell_order(&priority_client, &coin_symbol).await {
-                println!("🎉 Bot finished: Sell order executed successfully via priority channel!");
-                return;
+    let cfg = match Config::from_env() {
+        Ok(c) => c,
+        Err(errors) => {
+            eprintln!("❌ Invalid configuration:");
+            for e in errors {
+                eprintln!("   - {}", e);
             }
+            eprintln!("See .env.example for the expected variables.");
+            std::process::exit(1);
         }
+    };
+
+    let mode = if cfg.dry_run { "DRY RUN (simulation, no orders sent)" } else { "LIVE TRADING" };
+    println!("⚙️  Mode: {}", mode);
+    println!("🎯 Target: {} | sell {} {}", cfg.formatted_symbol(), cfg.coin_amount, cfg.base_coin);
+    println!("🔑 API key: {}", redact(&cfg.api_key));
+    if args.iter().any(|a| a == "--check-config") {
+        println!("✅ Configuration is valid.");
+        return;
+    }
+    if !cfg.dry_run {
+        println!("⚠️  LIVE MODE: a real market sell order will be placed on detection.");
+    }
+
+    let client = ClientBuilder::new()
+        .tcp_keepalive(Some(Duration::from_secs(60)))
+        .timeout(Duration::from_secs(10))
+        .pool_max_idle_per_host(10)
+        .build()
+        .expect("Failed to build HTTP client");
+
+    let bot = Arc::new(Bot {
+        symbol: cfg.formatted_symbol(),
+        order_body: market_sell_body(
+            &cfg.formatted_symbol(),
+            &cfg.coin_amount,
+            &format!("hft-{}", now_millis()),
+        ),
+        balance_path: format!("{}?coin={}", BALANCE_PATH, cfg.base_coin),
+        cfg,
+        client,
+        balance_cache: Mutex::new(None),
     });
 
-    // Main loop - process regular detection events
-    while let Some(coin_symbol) = rx.recv().await {
-        if ORDER_EXECUTED.load(Ordering::SeqCst) {
-            println!("✅ Order already executed, exiting main loop.");
-            break;
-        }
+    println!("🚀 Starting Bitget HFT Bot");
+    warm_up_connections(&bot.client).await;
 
-        if execute_sell_order(&client, &coin_symbol).await {
-            println!("🎉 Bot finished: Sell order executed successfully!");
-            break;
-        } else {
-            println!("🔄 Retrying sell order...");
-            sleep(Duration::from_millis(100)).await;
+    if !bot.cfg.dry_run {
+        println!("🔐 Checking authentication...");
+        match bot.check_balance().await {
+            Some(b) => println!("✅ Authentication successful. Available {}: {}", bot.cfg.base_coin, b),
+            None => println!("⚠️ Could not read {} balance. Check API credentials and permissions.", bot.cfg.base_coin),
         }
     }
 
+    let (tx, mut rx) = mpsc::channel::<String>(32);
+    let (priority_tx, mut priority_rx) = mpsc::channel::<String>(8);
+
+    let token = bot.cfg.target_token.clone();
+    tokio::spawn(listen_websocket(token, priority_tx));
+    tokio::spawn(poll_token_status(bot.clone(), tx));
+
+    // WebSocket detections are served first; polling is the fallback.
+    loop {
+        let detected = tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => {
+                println!("🛑 Interrupted, shutting down.");
+                break;
+            }
+            Some(s) = priority_rx.recv() => s,
+            Some(s) = rx.recv() => s,
+            else => break,
+        };
+
+        if bot.execute_sell_order(&detected).await {
+            println!("🎉 Bot finished successfully.");
+            break;
+        }
+        if ORDER_ATTEMPTS.load(Ordering::SeqCst) >= MAX_ORDER_ATTEMPTS {
+            eprintln!("❌ Giving up after {} failed order attempts.", MAX_ORDER_ATTEMPTS);
+            ORDER_EXECUTED.store(true, Ordering::SeqCst); // stops background tasks
+            std::process::exit(1);
+        }
+        println!("🔄 Retrying sell order...");
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    ORDER_EXECUTED.store(true, Ordering::SeqCst);
     println!("🏁 Bot execution complete");
 }
