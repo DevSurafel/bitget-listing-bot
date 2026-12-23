@@ -1,4 +1,4 @@
-# HFT Token Sniper (Bitget listing sell bot)
+# Bitget Listing Bot
 
 **A low-latency Rust bot that watches Bitget for a new spot listing and market-sells a preset amount the moment the pair goes live. Runs in safe simulation mode by default.**
 
