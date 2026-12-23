@@ -1,354 +1,187 @@
-# 🚀 Bitget HFT Trading Bot
+# HFT Token Sniper (Bitget listing sell bot)
 
-A high-frequency trading (HFT) bot built in Rust that monitors Bitget exchange for a specific token listing and automatically executes market sell orders with minimal latency.
+**A low-latency Rust bot that watches Bitget for a new spot listing and market-sells a preset amount the moment the pair goes live. Runs in safe simulation mode by default.**
 
-## 📋 Table of Contents
+[![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
+[![Tokio](https://img.shields.io/badge/async-Tokio-blue)](https://tokio.rs/)
+[![Bitget API](https://img.shields.io/badge/Bitget-API%20v2-00b0ff)](https://www.bitget.com/api-doc/common/intro)
+[![CI](https://github.com/DevSurafel/HFT-TOKEN-SNIPER/actions/workflows/ci.yml/badge.svg)](https://github.com/DevSurafel/HFT-TOKEN-SNIPER/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-- [Features](#-features)
-- [How It Works](#-how-it-works)
-- [Technology Stack](#️-technology-stack)
-- [Prerequisites](#-prerequisites)
-- [Installation](#-installation)
-- [Configuration](#️-configuration)
-- [Usage](#-usage)
-- [Architecture](#-architecture)
-- [Performance Optimizations](#-performance-optimizations)
-- [Security Considerations](#-security-considerations)
-- [Troubleshooting](#-troubleshooting)
-- [Disclaimer](#️-disclaimer)
-- [License](#-license)
+> [!CAUTION]
+> **Risk disclaimer. Read before use.**
+> - This software is **not financial advice**. It is an educational/engineering project.
+> - **Use at your own risk.** With `DRY_RUN=false` it places **real market orders** with real funds. Market orders on fresh listings can fill at very bad prices (slippage, thin order books, wild volatility). You can lose money.
+> - **Test first.** This bot trades on Bitget (a centralized exchange), not on-chain, so there is no devnet. Its equivalent is the default dry-run mode: run it until you understand exactly what it will do, then try a tiny `COIN_AMOUNT` on a dedicated sub-account before using real size.
+> - Check that automated trading is allowed for you under Bitget's terms and your local laws.
+> - The software is provided "as is", without warranty of any kind. The author is not responsible for any losses.
 
 ---
 
-## ✨ Features
+## Overview
 
-- **Real-time WebSocket monitoring** for instant token detection
-- **Fallback HTTP polling** mechanism for reliability
-- **Sub-second latency** for order execution
-- **Balance caching** to minimize redundant API calls
-- **Atomic state management** to prevent duplicate orders
-- **Pre-computed signatures** and payloads for faster execution
-- **Auto-reconnect** for WebSocket with exponential backoff
-- **Connection warmup** and DNS pre-caching
-- **Concurrent detection channels** (priority + regular)
+When a token is about to list on Bitget, its spot pair (for example `PAWSUSDT`) is not yet tradable. This bot watches for the pair through two independent channels and, as soon as it is reported **online**, sends one market sell order for the configured quantity of the base coin.
 
----
+- **WebSocket** (priority): subscribes to the public `ticker` channel for the pair; the first ticker push means trading is live.
+- **HTTP polling** (fallback): queries the public symbol-info endpoint every `POLL_INTERVAL_MS` and checks for `status: "online"`.
 
-## 🧠 How It Works
+Whichever fires first wins; atomic flags guarantee at most one order is sent.
 
-### 1. **Initialization Phase**
-   - Loads configuration from `.env` file
-   - Validates Bitget API credentials
-   - Warms up HTTP connections and DNS cache
-   - Pre-computes order signatures for faster execution
+## Features
 
-### 2. **Detection Phase**
-   - **WebSocket Listener**: Subscribes to Bitget's real-time ticker stream for the target token
-   - **HTTP Polling**: Queries `/api/spot/v1/public/products` endpoint as a fallback (50ms intervals)
-   - Both methods run concurrently for maximum reliability
+- **Dry-run by default**: with `DRY_RUN` unset or `true`, no authenticated request and no order is ever sent. The bot prints the exact order it *would* place and exits.
+- **Config validation**: every variable is checked at startup and all problems are reported together. `--check-config` validates and prints a redacted summary without connecting.
+- **Dual detection**: WebSocket ticker stream plus HTTP polling with exponential backoff on errors.
+- **Fresh request signing**: HMAC-SHA256 signature computed per request with the timestamp that is actually sent (query string included for GET).
+- **Duplicate protection**: atomic `ORDER_EXECUTED` / `ORDER_IN_PROGRESS` flags, a single `clientOid` reused across retries, and a hard cap of 5 live attempts.
+- **Balance pre-check**: reads the available balance of the base coin (cached for 5 s) and refuses to sell more than you hold.
+- **Business-code aware**: an HTTP 200 with a non-`00000` Bitget code is treated as a failure, not a success.
+- **Low latency setup**: pooled keep-alive HTTP client, connection warm-up, `target-cpu=native`, LTO release profile.
+- **Safe logging**: credentials are never printed (the API key is shown as its first 6 characters only).
+- **Clean shutdown**: exits after the order or on Ctrl+C.
 
-### 3. **Execution Phase**
-   - When target token is detected:
-     1. Checks account balance (with 5-second cache)
-     2. Validates sufficient funds
-     3. Places market sell order immediately
-     4. Uses atomic flags to prevent duplicate executions
+## How it works
 
-### 4. **Termination**
-   - Bot automatically stops after successful order execution
-   - All background tasks are cleanly terminated
-
----
-
-## 🛠️ Technology Stack
-
-| Component | Technology |
-|-----------|-----------|
-| **Language** | [Rust](https://www.rust-lang.org/) (Edition 2021) |
-| **Async Runtime** | [Tokio](https://tokio.rs/) (multi-threaded) |
-| **HTTP Client** | [Reqwest](https://docs.rs/reqwest) |
-| **WebSocket** | [Tokio-Tungstenite](https://docs.rs/tokio-tungstenite) |
-| **Serialization** | [Serde](https://serde.rs/) & [serde_json](https://docs.rs/serde_json) |
-| **Cryptography** | HMAC-SHA256 ([hmac](https://docs.rs/hmac), [sha2](https://docs.rs/sha2)) |
-| **Environment Variables** | [dotenv](https://docs.rs/dotenv) |
-
----
-
-## 📦 Prerequisites
-
-- **Rust** 1.70 or higher ([Install Rust](https://rustup.rs/))
-- **Bitget Account** with API access enabled
-- **API Credentials**:
-  - API Key
-  - Secret Key
-  - Passphrase
-
----
-
-## 🔧 Installation
-
-1. **Clone the repository:**
-   ```bash
-   git clone https://github.com/yourusername/bitget-hft-bot.git
-   cd bitget-hft-bot
-   ```
-
-2. **Install dependencies:**
-   ```bash
-   cargo build --release
-   ```
-
-3. **Create `.env` file:**
-   ```bash
-   cp .env.example .env
-   ```
-
-4. **Configure your credentials** (see [Configuration](#️-configuration))
-
----
-
-## ⚙️ Configuration
-
-Create a `.env` file in the project root with the following variables:
-
-```env
-# Bitget API Credentials
-BITGET_API_KEY=your_api_key_here
-BITGET_SECRET_KEY=your_secret_key_here
-BITGET_PASSPHRASE=your_passphrase_here
-
-# Trading Parameters
-TARGET_TOKEN=PAWSUSDT
-COIN_AMOUNT=1020200
+```mermaid
+flowchart LR
+    A[Load .env and validate config] -->|invalid| X[Print all errors, exit 1]
+    A --> B[Warm up HTTPS pool]
+    B --> C{DRY_RUN?}
+    C -->|false| D[Signed balance check]
+    C -->|true| E
+    D --> E[Start detectors]
+    E --> W[WebSocket ticker<br/>wss://ws.bitget.com/v2/ws/public]
+    E --> P[HTTP poll<br/>/api/v2/spot/public/symbols]
+    W -->|priority channel| M[Main loop]
+    P -->|regular channel| M
+    M --> O{DRY_RUN?}
+    O -->|true| S[Print simulated order, exit]
+    O -->|false| L[Balance check, signed POST<br/>/api/v2/spot/trade/place-order]
+    L -->|code 00000| Done[Done]
+    L -->|error| R[Retry, max 5 attempts]
 ```
 
-### Configuration Parameters
+## Tech stack
 
-| Variable | Description | Example |
-|----------|-------------|---------|
-| `BITGET_API_KEY` | Your Bitget API key | `bg_xxxxx...` |
-| `BITGET_SECRET_KEY` | Your Bitget secret key | `c347ccb5f4d7...` |
-| `BITGET_PASSPHRASE` | Your API passphrase | `MyPassphrase123` |
-| `TARGET_TOKEN` | Token symbol to monitor | `PAWSUSDT` |
-| `COIN_AMOUNT` | Amount to sell (in token units) | `1020200` |
+| Component | Crate |
+|-----------|-------|
+| Language | Rust 2021 (stable) |
+| Async runtime | [tokio](https://tokio.rs/) |
+| HTTP | [reqwest](https://docs.rs/reqwest) |
+| WebSocket | [tokio-tungstenite](https://docs.rs/tokio-tungstenite) |
+| JSON | [serde_json](https://docs.rs/serde_json) |
+| Signing | [hmac](https://docs.rs/hmac) + [sha2](https://docs.rs/sha2) + [base64](https://docs.rs/base64) |
+| Config | [dotenvy](https://docs.rs/dotenvy) |
 
----
+## Setup
 
-## 🚀 Usage
+Prerequisites: Rust ([rustup](https://rustup.rs/)), and for live mode a Bitget account with an API key.
 
-### Run in Debug Mode
 ```bash
-cargo run
+git clone https://github.com/DevSurafel/HFT-TOKEN-SNIPER.git
+cd HFT-TOKEN-SNIPER
+cp .env.example .env      # then edit .env
+cargo build --release
 ```
 
-### Run Optimized Release Build
+### Environment variables
+
+| Variable | Required | Default | Description |
+|----------|----------|---------|-------------|
+| `DRY_RUN` | no | `true` | `true/false` (also `1/0`, `yes/no`). Only `false` sends real orders. |
+| `TARGET_TOKEN` | yes | | Spot pair to watch, e.g. `PAWSUSDT` (no `_SPBL` suffix in API v2). |
+| `COIN_AMOUNT` | yes | | Quantity of the base coin to sell, a plain positive decimal. |
+| `BASE_COIN` | no | derived | Coin for the balance check. Derived from pairs ending in USDT, USDC, BTC, ETH or BGB. |
+| `POLL_INTERVAL_MS` | no | `50` | Polling interval, 10 to 60000. |
+| `BITGET_API_KEY` | live only | | API key. |
+| `BITGET_SECRET_KEY` | live only | | API secret. |
+| `BITGET_PASSPHRASE` | live only | | API passphrase. |
+
+Recommended API key settings: **Trade permission only, no withdrawals**, IP whitelist, and a sub-account holding only the coins you intend to sell.
+
+## Usage
+
 ```bash
+# Validate configuration only (no network)
+cargo run --release -- --check-config
+
+# Simulation (default): detects the listing and prints the order it would send
+cargo run --release
+
+# Live trading: only after testing, with DRY_RUN=false in .env
 cargo run --release
 ```
 
-### Example Output
+Example dry run against an already listed pair (real output):
+
 ```
-🚀 Starting Bitget HFT Bot at 2025-01-15 14:33:21
-🎯 Targeting token: PAWSUSDT
+⚙️  Mode: DRY RUN (simulation, no orders sent)
+🎯 Target: BTCUSDT | sell 0.001 BTC
+🔑 API key: <unset>
+🚀 Starting Bitget HFT Bot
 🔥 Warming up connections and DNS cache...
 ✅ Connection warmup complete
-🔐 Checking authentication and pre-warming API connections...
-✅ Authentication successful. Available balance: 1500000.0
-🔗 Connecting to WebSocket: wss://ws.bitget.com/spot/v1/stream
-✅ WebSocket connected!
-🚨 TARGET TOKEN DETECTED via WebSocket: PAWSUSDT
-⏱ Preparation time: 2.3ms
-⏱ Sell order request latency: 156ms
-📊 Response Status: 200 | {"code":"00000","msg":"success",...}
-✅ SELL ORDER PLACED FOR PAWSUSDT_SPBL at SystemTime { ... }
-🎉 Bot finished: Sell order executed successfully via priority channel!
+🔗 Connecting to WebSocket: wss://ws.bitget.com/v2/ws/public
+🚨 Token BTCUSDT detected via polling!
+🧪 DRY RUN: BTCUSDT detected, would POST https://api.bitget.com/api/v2/spot/trade/place-order
+🧪 DRY RUN: order body {"clientOid":"hft-1798009059664","force":"gtc","orderType":"market","side":"sell","size":"0.001","symbol":"BTCUSDT"}
+🧪 DRY RUN: no order was sent. Set DRY_RUN=false to trade for real.
+🎉 Bot finished successfully.
 ```
 
----
-
-## 🏗️ Architecture
-
-### Core Components
+Invalid configuration is rejected up front:
 
 ```
-┌─────────────────────────────────────────────────────────────┐
-│                         Main Thread                          │
-│  - Initializes HTTP client with connection pooling          │
-│  - Loads environment variables                               │
-│  - Spawns concurrent tasks                                   │
-└────────────────┬────────────────────────────┬────────────────┘
-                 │                            │
-        ┌────────▼────────┐          ┌────────▼────────┐
-        │  WebSocket      │          │  HTTP Polling   │
-        │  Listener       │          │  Fallback       │
-        │  (Priority)     │          │  (Regular)      │
-        └────────┬────────┘          └────────┬────────┘
-                 │                            │
-                 └──────────┬─────────────────┘
-                            │
-                   ┌────────▼────────┐
-                   │  Order Executor │
-                   │  (Atomic State) │
-                   └─────────────────┘
+❌ Invalid configuration:
+   - BITGET_API_KEY is required when DRY_RUN=false
+   - BITGET_SECRET_KEY is required when DRY_RUN=false
+   - BITGET_PASSPHRASE is required when DRY_RUN=false
 ```
 
-### Thread Safety
+## Project structure
 
-- **Atomic Flags**: `ORDER_EXECUTED` and `ORDER_IN_PROGRESS` prevent race conditions
-- **Lazy Static**: Pre-computed values loaded once at startup
-- **Mutex-Protected Cache**: Balance cache uses `tokio::sync::Mutex`
-- **Channel Communication**: `mpsc` channels for inter-task messaging
+```
+.
+├── src/
+│   ├── lib.rs        # config + validation, signing, payloads, response parsing (unit-tested)
+│   └── main.rs       # runtime: HTTP client, WebSocket listener, poller, order executor
+├── tests/fixtures/   # independently computed HMAC test vector
+├── .cargo/config.toml  # target-cpu=native for the trading host
+├── .github/workflows/ci.yml
+├── .env.example
+└── Cargo.toml
+```
 
----
+## Tests
 
-## ⚡ Performance Optimizations
+```bash
+cargo test
+cargo clippy --all-targets -- -D warnings
+```
 
-1. **Pre-computed Signatures**: Order signatures calculated at startup
-2. **Connection Pooling**: HTTP client maintains persistent connections
-3. **DNS Caching**: Pre-warms DNS resolution for API endpoints
-4. **Balance Caching**: 5-second cache reduces redundant API calls
-5. **Concurrent Detection**: WebSocket + polling run in parallel
-6. **Lazy Evaluation**: Configuration loaded once using `once_cell::Lazy`
-7. **Minimal Timeouts**: 800ms for order execution (balance between speed and reliability)
+The 12 unit tests cover config defaults and validation, live-mode credential checks, amount parsing, base-coin derivation, the HMAC signature (checked against an `openssl` generated vector), the order body, symbol and WebSocket detection (using real Bitget v2 message shapes), balance parsing and secret redaction. CI runs build, tests, clippy and a `--check-config` smoke test on every push.
 
-### Measured Latency
-- **Preparation Time**: ~2-5ms
-- **Order Execution**: ~100-200ms (network dependent)
-- **Total Response Time**: ~150-250ms from detection to order placement
+## What's new in v0.2
 
----
+- Migrated from the decommissioned Bitget v1 API to **API v2** (REST and WebSocket). v1 now answers `code 30032: The V1 API has been decommissioned`, so the previous version could no longer detect anything or trade.
+- Fixed request signing: the order signature used to be computed once at startup with a different timestamp from the one sent, so live orders would be rejected.
+- Fixed the build: `dotenv` was used but not declared in `Cargo.toml`; replaced with `dotenvy`. Removed unused crates and the unused Node files.
+- Fixed the balance check looking up the pair (`PAWSUSDT`) instead of the coin (`PAWS`).
+- Fixed the process hanging after a WebSocket-triggered order.
+- Added dry-run default, config validation, `--check-config`, retry cap, business-code checks, Ctrl+C handling, unit tests and CI.
 
-## 🔒 Security Considerations
+## Roadmap
 
-### ⚠️ CRITICAL: Protect Your API Credentials
+- Optional limit-sell with a price floor to cap slippage
+- Query order status by `clientOid` after a timeout
+- Structured (JSON) logging and latency histogram
 
-1. **Never commit `.env` to version control**
-   - Add `.env` to `.gitignore`
-   - Use `.env.example` as a template
+## License
 
-2. **API Permission Settings**
-   - Enable only **Trade** permission (no withdrawals)
-   - Whitelist your IP address in Bitget settings
-   - Use a sub-account with limited funds
+[MIT](LICENSE) © 2025 Surafel Diriba
 
-3. **Environment Security**
-   - Run on trusted infrastructure only
-   - Use encrypted connections (HTTPS/WSS)
-   - Monitor for unauthorized access
+## Author
 
-4. **Code Review**
-   - Audit changes before deploying
-   - Test in paper trading mode first
-   - Set reasonable `COIN_AMOUNT` limits
-
----
-
-## 🐛 Troubleshooting
-
-### Bot Won't Start
-
-**Problem**: `BITGET_API_KEY must be set in .env file`
-
-**Solution**: Ensure `.env` file exists and contains all required variables
-
----
-
-### WebSocket Connection Failed
-
-**Problem**: `WebSocket connection failed: ... Retrying in 1s...`
-
-**Solution**: 
-- Check internet connection
-- Verify Bitget API is accessible
-- Check for firewall/proxy blocking WSS connections
-
----
-
-### Authentication Failed
-
-**Problem**: `⚠️ Could not validate authentication. Please check your API credentials.`
-
-**Solution**:
-- Verify API credentials are correct
-- Check API permissions (Trade must be enabled)
-- Ensure IP whitelist is configured if enabled
-
----
-
-### Insufficient Balance
-
-**Problem**: `⚠️ Insufficient balance: 100 available, 1020200 requested`
-
-**Solution**: Adjust `COIN_AMOUNT` in `.env` to match your available balance
-
----
-
-### Order Already Executed
-
-**Problem**: `⚠️ Order already executed, skipping duplicate.`
-
-**Solution**: This is expected behavior - restart bot to allow new orders
-
----
-
-## ⚖️ Disclaimer
-
-> **USE AT YOUR OWN RISK**
-> 
-> This bot executes **real market orders** on your Bitget account. Cryptocurrency trading involves substantial risk of loss. The authors are not responsible for any financial losses incurred.
->
-> **Before using with real funds:**
-> - Thoroughly test in a sandbox/paper trading environment
-> - Start with small amounts
-> - Understand market volatility and slippage
-> - Never invest more than you can afford to lose
-
----
-
-## 📄 License
-
-MIT License
-
-Copyright (c) 2025
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
----
-
-## 🤝 Contributing
-
-Contributions are welcome! Please:
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/improvement`)
-3. Commit your changes (`git commit -am 'Add new feature'`)
-4. Push to the branch (`git push origin feature/improvement`)
-5. Open a Pull Request
-
----
-
-## 📞 Support
-
-For questions or issues:
-- Open an [Issue](https://github.com/yourusername/bitget-hft-bot/issues)
-- Read the [Bitget API Documentation](https://bitgetlimited.github.io/apidoc/en/spot/)
-
----
-
-**Made with ⚡ by [Your Name]**
+**Surafel Diriba**
+- GitHub: [@DevSurafel](https://github.com/DevSurafel)
+- Portfolio: [devsurafel.github.io](https://devsurafel.github.io)

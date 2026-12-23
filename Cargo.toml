@@ -2,7 +2,6 @@
 name = "hft-bot"
 version = "0.2.0"
 edition = "2021"
-rust-version = "1.70"
 description = "Low-latency Bitget new-listing sell bot with dry-run mode by default"
 authors = ["Surafel Diriba"]
 license = "MIT"
