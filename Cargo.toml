@@ -5,7 +5,7 @@ edition = "2021"
 description = "Low-latency Bitget new-listing sell bot with dry-run mode by default"
 authors = ["Surafel Diriba"]
 license = "MIT"
-repository = "https://github.com/DevSurafel/HFT-TOKEN-SNIPER"
+repository = "https://github.com/DevSurafel/bitget-listing-bot"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "signal"] }

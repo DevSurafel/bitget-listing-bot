@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2021-orange?logo=rust)](https://www.rust-lang.org/)
 [![Tokio](https://img.shields.io/badge/async-Tokio-blue)](https://tokio.rs/)
 [![Bitget API](https://img.shields.io/badge/Bitget-API%20v2-00b0ff)](https://www.bitget.com/api-doc/common/intro)
-[![CI](https://github.com/DevSurafel/HFT-TOKEN-SNIPER/actions/workflows/ci.yml/badge.svg)](https://github.com/DevSurafel/HFT-TOKEN-SNIPER/actions/workflows/ci.yml)
+[![CI](https://github.com/DevSurafel/bitget-listing-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/DevSurafel/bitget-listing-bot/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
 > [!CAUTION]
@@ -78,8 +78,8 @@ flowchart LR
 Prerequisites: Rust ([rustup](https://rustup.rs/)), and for live mode a Bitget account with an API key.
 
 ```bash
-git clone https://github.com/DevSurafel/HFT-TOKEN-SNIPER.git
-cd HFT-TOKEN-SNIPER
+git clone https://github.com/DevSurafel/bitget-listing-bot.git
+cd bitget-listing-bot
 cp .env.example .env      # then edit .env
 cargo build --release
 ```
