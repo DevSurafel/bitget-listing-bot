@@ -184,4 +184,4 @@ The 12 unit tests cover config defaults and validation, live-mode credential che
 
 **Surafel Diriba**
 - GitHub: [@DevSurafel](https://github.com/DevSurafel)
-- Portfolio: [devsurafel.github.io](https://devsurafel.github.io)
+- Portfolio: [devsurafel.github.io](https://devsurafel.github.io/?utm_source=bitget-listing-bot)
